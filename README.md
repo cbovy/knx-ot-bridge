@@ -1,0 +1,128 @@
+# KNX ↔ OpenTherm bridge (ESP32-S3)
+
+Couples a **Berker B.IQ room temperature controller (RTR)** on KNX to a **heat pump with an OpenTherm
+interface**, without Home Assistant and without a commercial OpenTherm gateway.
+The ESP32 is the OpenTherm **master** (thermostat). It talks to the KNX bus through a **KNX IP interface**
+(KNXnet/IP tunneling) and has its own minimal tunneling client, so no KNX library is needed.
+
+> **Status: experimental.** Developed and bench-tested with a Berker B.IQ RTR, a KNX IP interface and a
+> LEOTRO OpenTherm Master Board (ESP32-S3). Use at your own risk and verify the behaviour of your heat pump
+> before leaving it unattended. See [Safety](#safety).
+
+## How it works
+
+```
+Berker B.IQ RTR ──KNX──> KNX IP interface ──UDP/LAN──> ESP32-S3 ──OpenTherm──> heat pump
+   (PI controller)                                    (this firmware)
+```
+
+1. The B.IQ calculates a **continuous control value** (0–100 %, "Heating (1st control circuit)", DPT 5.001).
+2. The ESP maps it linearly to a flow temperature: `0 % → flowMin`, `100 % → flowMax`
+   (defaults 25 °C … 45 °C) and sends it as `TSet` (OpenTherm ID 1).
+3. Heat demand is the **CH enable bit** in the OpenTherm status frame (ID 0). It turns on at
+   `demandOn` (default 5 %) and off at `demandOff` (default 0 %), so the heat pump is not started
+   by a mere set-point of 25 °C.
+4. The B.IQ's actual room temperature (DPT 9.001) is forwarded to OT ID 24 and its desired room
+   temperature to OT ID 16.
+5. Measured flow/return temperature, CH-active and fault bits can be written back to KNX (optional).
+
+OpenTherm IDs used: 0 (status), 1 (TSet), 3 (slave config), 16 (room setpoint), 24 (room temperature),
+25 (flow temperature), 28 (return temperature).
+
+### Fail-safe behaviour
+
+- No fresh control value for `ctrlTimeoutMin` (default 20 min) → heat demand off.
+- Room temperature older than `roomTimeoutMin` (default 30 min) is no longer forwarded.
+- KNX group values are only written back while the OpenTherm link is up.
+- The OpenTherm link is polled every second (the specification requires at least one message per second).
+
+## Hardware
+
+- ESP32-S3 board with an OpenTherm master interface. Tested: **LEOTRO OpenTherm Master Board**
+  (OT in = GPIO10, OT out = GPIO3, as in the ESPHome naming: seen from the ESP).
+- A KNX IP interface with a free tunnel (not a router in routing-only mode).
+- Berker B.IQ push button with RTR (order numbers 756635xx … 756656xx).
+
+## Build and flash
+
+Requires [PlatformIO](https://platformio.org/).
+
+```
+cp src/secrets.example.h src/secrets.h     # then edit WiFi credentials
+pio run -t upload
+pio device monitor
+```
+
+`src/secrets.h` is in `.gitignore`. It holds only the WiFi credentials, the device host name and an optional
+password for the web page. All other settings are stored in flash and edited on the web page.
+
+## First start and web page
+
+After connecting to WiFi the device prints its address on the serial console and (if configured) via syslog:
+
+```
+WEB: http://<ip>/  (or http://knx-ot-bridge.local/)
+```
+
+The page shows live status (control value, temperatures, demand, OpenTherm link …) and has a form for
+every parameter: KNX interface address, all group addresses, the flow temperature range, thresholds, time-outs,
+OpenTherm pins, syslog, NTP and time zone. **Save and restart** validates the input, stores it in NVS and reboots.
+**Defaults** erases the stored settings. Set `WEB_PASS` in `secrets.h` to protect the page with HTTP basic
+authentication (user `admin`). The page uses plain HTTP — use it on a trusted network only.
+
+Outbound group addresses (flow requested, flow measured, return measured, heating active, fault) are
+**empty by default** and nothing is sent until you fill them in. The three inbound addresses and the
+KNX interface address must be set before the bridge is useful.
+
+## Configuring the B.IQ RTR (ETS)
+
+Communication objects of control circuit 1 (names from the B.IQ technical documentation):
+
+| Object | Name | DPT | Link to |
+|---|---|---|---|
+| 42 | Heating (1st control circuit) — continuous | 5.001 | *control value* group address |
+| 23 | Actual temperature | 9.001 | *actual room temperature* group address |
+| 50 | Set value temperature | 9.001 | *desired room temperature* group address |
+
+Parameters (branch "room temperature regulator function"):
+
+- "type of heating control" = **Continuous PI control**
+- "automatic transmission at modification by…" a small threshold, and "cycle time for automatic transmission…"
+  **≤ 10 min** (e.g. 5 min) — this is the heartbeat; the bridge switches heating off after the timeout.
+- Output not inverted.
+- Room temperature and set value: send on change (e.g. 0.2 K / 0.5 K) and cyclically (e.g. 5–10 min).
+- Calibrate the internal sensor against a reference thermometer ("adjustment internal sensor…").
+
+Do not use the same group address for the B.IQ "Heating indication" (object 37) and the bridge's
+"heating active" feedback; they mean different things (controller demand vs. heat pump state).
+
+## Logging
+
+Everything is logged to the serial console and optionally via **syslog (UDP, RFC 3164)**. A status line every minute
+shows WiFi RSSI, KNX/OpenTherm state, control value and counters. Example rsyslog setup:
+
+```
+# /etc/rsyslog.d/30-knx-ot.conf
+module(load="imudp")
+input(type="imudp" port="514")
+if $programname == 'knx-ot' then /var/log/knx-ot.log
+& stop
+```
+
+## Safety
+
+- This project can start a heat pump. Test with the heat pump's own protections active and do not rely on this
+  firmware as the only safety mechanism.
+- A wrong OpenTherm pin setting cannot be corrected from the web page if the device crashes at boot; erase the
+  flash (`pio run -t erase`) and reflash.
+- No warranty; see the [LICENSE](LICENSE).
+
+## Known limitations
+
+- Only OpenTherm master mode, single KNX tunnel, DPT 1.001/5.001/9.001 only.
+- OpenTherm library warnings (`B000` deprecated, `volatile++`) come from the library, not from this project.
+- The web page is not encrypted.
+
+## Licence
+
+[MIT](LICENSE). The OpenTherm library used as a dependency is also MIT licensed (© Ihor Melnyk).
