@@ -448,6 +448,10 @@ void otWriteAck(const OtReq& rq, unsigned long r, bool valid) {
 
 void otHandleResponse(const OtReq& rq, unsigned long r, int st) {
   bool valid = ot->isValidResponse(r);
+  // Stricter check: a read must be answered with READ_ACK (4) carrying the same data ID.
+  // Corrupted frames can pass the parity check, so reject anything that does not match.
+  if (valid && rq.type == OT_READ &&
+      (((r >> 28) & 7) != 4 || ((r >> 16) & 0xFF) != rq.id)) valid = false;
 
   if (rq.id == 0) {                             // Status = heartbeat + CH enable
     if (!valid) {
@@ -496,8 +500,10 @@ void otHandleResponse(const OtReq& rq, unsigned long r, int st) {
   if (rq.type == OT_WRITE) { otWriteAck(rq, r, valid); return; }
 
   otRx(rq.id, rq.label, r);
-  if (valid && rq.id == 25) boilerTemp = f88(r & 0xFFFF);
-  if (valid && rq.id == 28) returnTemp = f88(r & 0xFFFF);
+  // Plausibility limits (0..100 C) so line noise never reaches the logs or KNX
+  auto plausible = [](float t) { return !isnan(t) && t >= 0.0f && t <= 100.0f; };
+  if (valid && rq.id == 25) { float t = f88(r & 0xFFFF); if (plausible(t)) boilerTemp = t; else LOGW("OT: implausible flow %.1f C ignored", t); }
+  if (valid && rq.id == 28) { float t = f88(r & 0xFFFF); if (plausible(t)) returnTemp = t; else LOGW("OT: implausible return %.1f C ignored", t); }
   if (rq.id == 28)                              // last of the slow reads: summary
     LOGI("OT: demand=%d flow requested=%.1f measured=%.1f return=%.1f CH=%d flame=%d fault=%d",
          demand, flowSet, boilerTemp, returnTemp, chActive, flame, fault);

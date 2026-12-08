@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.2.1"
 
 // Group address as a number. 0 = not used.
 constexpr uint16_t GA(uint8_t m, uint8_t mid, uint8_t sub) {
