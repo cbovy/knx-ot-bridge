@@ -74,6 +74,27 @@ Outbound group addresses (flow requested, flow measured, return measured, heatin
 **empty by default** and nothing is sent until you fill them in. The three inbound addresses and the
 KNX interface address must be set before the bridge is useful.
 
+## Firmware updates over WiFi (OTA)
+
+Two ways, both available once the device runs a firmware with OTA support and the `default_8MB.csv`
+partition table (set in `platformio.ini`). **The first flash of this version must be done over USB.**
+
+1. **Web page:** open the device page, section *Firmware update*, choose `firmware.bin`
+   (`.pio/build/opentherm_s3/firmware.bin`) and press *Upload and restart*.
+2. **PlatformIO:** `pio run -e opentherm_s3_ota -t upload` (uploads to `knx-ot-bridge.local`; edit
+   `upload_port` for an IP address).
+
+Notes:
+
+- If `WEB_PASS` in `secrets.h` is set, it is required for the web upload (user `admin`) and is also the
+  ArduinoOTA password. For PlatformIO copy `platformio_override.example.ini` to `platformio_override.ini`
+  (git-ignored) and put the same password in `upload_flags = --auth=...`. **With an empty `WEB_PASS` anyone on
+  your LAN can replace the firmware**, so set a password.
+- During an update the main loop is blocked: the OpenTherm heartbeat and the KNX tunnel stop for a moment,
+  and heating pauses. Update when no heat is needed. A failed upload leaves the old firmware running; a
+  firmware that crashes at boot has to be reflashed over USB.
+- Settings (NVS) are kept across updates.
+
 ## Configuring the B.IQ RTR (ETS)
 
 Communication objects of control circuit 1 (names from the B.IQ technical documentation):

@@ -10,6 +10,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <OpenTherm.h>
+#include <ArduinoOTA.h>
 #include <esp_system.h>
 #include <stdarg.h>
 #include <time.h>
@@ -588,6 +589,17 @@ void setup() {
   ot = new OpenTherm(cfg.otIn, cfg.otOut);
   ot->begin(otIsr, otProcessResponse);
   webSetup();
+
+  // Network OTA for PlatformIO (upload_protocol = espota). mDNS is already started by webSetup().
+  ArduinoOTA.setHostname(DEVICE_HOSTNAME);
+  ArduinoOTA.setMdnsEnabled(false);
+  if (WEB_PASS[0] != '\0') ArduinoOTA.setPassword(WEB_PASS);
+  ArduinoOTA.onStart([]() { LOGI("OTA: start"); });
+  ArduinoOTA.onEnd([]() { LOGI("OTA: done, restarting"); });
+  ArduinoOTA.onError([](ota_error_t e) { LOGW("OTA: error %u", (unsigned)e); });
+  ArduinoOTA.begin();
+  MDNS.enableArduino(3232, WEB_PASS[0] != '\0');
+  LOGI("Firmware %s, built %s %s", FW_VERSION, __DATE__, __TIME__);
 }
 
 void loop() {
@@ -598,6 +610,7 @@ void loop() {
     else LOGW("WiFi: CONNECTION LOST (reason %d)", (int)wifiDiscReason);
     wasWifi = nowWifi;
   }
+  ArduinoOTA.handle();
   webLoop();
   knxLoop();
   computeControl();

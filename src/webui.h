@@ -2,6 +2,7 @@
 #pragma once
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <Update.h>
 
 WebServer web(80);
 uint32_t  webRestartAt = 0;
@@ -12,6 +13,9 @@ static bool webAuth() {
   web.requestAuthentication();
   return false;
 }
+
+// Like webAuth(), but without sending a challenge (used inside the upload callback).
+static bool webAuthOk() { return WEB_PASS[0] == '\0' || web.authenticate("admin", WEB_PASS); }
 
 static String esc(const String& s) {
   String o;
@@ -98,6 +102,10 @@ static void webForm(const String& errors, Config& c) {
        "<form method=post action=/reset style=display:inline onsubmit=\"return confirm('Reset all settings to defaults?')\">"
        "<button class=r>Defaults</button></form>"
        "<p><small>WiFi credentials are in secrets.h and cannot be changed here.</small></p>"
+       "<h2>Firmware update</h2>"
+       "<form method=post action=/update enctype=multipart/form-data>"
+       "<input type=file name=firmware accept=.bin required> <button class=r>Upload and restart</button></form>"
+       "<small>Heating pauses during the update. Firmware " FW_VERSION " (built " __DATE__ " " __TIME__ ")</small>"
        "<script>function u(){fetch('/status').then(r=>r.json()).then(d=>{"
        "const s=(i,v)=>{const e=document.getElementById(i);if(e)e.textContent=v};"
        "const yn=v=>v?'yes':'no',ok=v=>v?'connected':'NONE';"
@@ -160,11 +168,52 @@ static void webRestartPage(const char* msg) {
   webRestartAt = millis() + 1500;
 }
 
+// ---- Firmware update through the browser (multipart upload of firmware.bin) ----
+static bool updAuthed = false;
+
+static void webUpdateUpload() {
+  HTTPUpload& up = web.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    updAuthed = webAuthOk();
+    if (!updAuthed) return;
+    LOGI("OTA(web): start, file %s", up.filename.c_str());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) LOGW("OTA(web): begin failed: %s", Update.errorString());
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (updAuthed && Update.write(up.buf, up.currentSize) != up.currentSize)
+      LOGW("OTA(web): write failed: %s", Update.errorString());
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!updAuthed) return;
+    if (Update.end(true)) LOGI("OTA(web): done, %u bytes", (unsigned)up.totalSize);
+    else LOGW("OTA(web): end failed: %s", Update.errorString());
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (updAuthed) Update.abort();
+    LOGW("OTA(web): aborted");
+  }
+}
+
+static void webUpdateDone() {
+  if (!webAuth()) return;
+  bool ok = updAuthed && !Update.hasError();
+  web.sendHeader("Connection", "close");
+  if (ok) {
+    web.send(200, "text/html; charset=utf-8",
+      "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content='15;url=/'>"
+      "<body style='font-family:sans-serif'><h2>Update OK</h2><p>The device is restarting...</p>");
+    webRestartAt = millis() + 1500;
+  } else {
+    web.send(500, "text/html; charset=utf-8",
+      "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif'>"
+      "<h2>Update failed</h2><p>The old firmware keeps running. Check that you selected firmware.bin for this board.</p>"
+      "<p><a href=/>Back</a></p>");
+  }
+}
+
 void webSetup() {
   if (MDNS.begin(DEVICE_HOSTNAME)) MDNS.addService("http", "tcp", 80);
   web.on("/", HTTP_GET, []() { if (webAuth()) webForm("", cfg); });
   web.on("/status", HTTP_GET, webStatus);
   web.on("/save", HTTP_POST, webSave);
+  web.on("/update", HTTP_POST, webUpdateDone, webUpdateUpload);
   web.on("/reboot", HTTP_POST, []() { if (!webAuth()) return; LOGI("WEB: restart requested"); webRestartPage("Restarting"); });
   web.on("/reset", HTTP_POST, []() {
     if (!webAuth()) return;
