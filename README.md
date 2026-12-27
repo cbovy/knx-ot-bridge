@@ -21,7 +21,8 @@ Berker B.IQ RTR ──KNX──> KNX IP interface ──UDP/LAN──> ESP32-S3 
    (defaults 25 °C … 45 °C) and sends it as `TSet` (OpenTherm ID 1).
 3. Heat demand is the **CH enable bit** in the OpenTherm status frame (ID 0). It turns on at
    `demandOn` (default 5 %) and off at `demandOff` (default 0 %), so the heat pump is not started
-   by a mere set-point of 25 °C.
+   by a mere set-point of 25 °C. Without demand the bridge also writes an explicit **TSet = 0**
+   (OT ID 1) instead of just stopping, because the heat pump may not follow CH-enable alone.
 4. The B.IQ's actual room temperature (DPT 9.001) is forwarded to OT ID 24 and its desired room
    temperature to OT ID 16.
 5. Measured flow/return temperature, CH-active and fault bits can be written back to KNX (optional).
@@ -74,6 +75,45 @@ Outbound group addresses (flow requested, flow measured, return measured, heatin
 **empty by default** and nothing is sent until you fill them in. The three inbound addresses and the
 KNX interface address must be set before the bridge is useful.
 
+## Alerts on your phone (Prowl, v0.4.1)
+
+Enter your Prowl API key on the web page under "Alerts" (stored in the flash of the device, not shown again; leave the field empty to keep it, `-` removes it). No key = off. A `PROWL_API_KEY` in `secrets.h` still works as a fallback.
+The bridge then sends a message when one of these lasts longer than the alert delay (default 5 min, setting
+"Alerts"): no KNX tunnel, no OpenTherm connection, heat pump fault bit, no control value from the thermostat
+(heating is off), very low memory. A quiet "Resolved" message follows when the problem is gone, and a message
+after WiFi was lost for longer than the delay. After every restart a message tells the reason (power, crash,
+watchdog, brown-out, web page); crashes and watchdog resets have priority 1. "Send test alert" on the web page tests the key.
+Sending runs in its own task and never delays the control loop. The connection to api.prowlapp.com is encrypted,
+the server certificate is not verified (only the API key is in the message).
+
+**Automatic recovery of the KNX tunnel:** when the tunnel cannot be opened, the UDP socket is reopened every 30 s.
+After 10 minutes without a tunnel (setting "Restart when KNX tunnel is down", 0 = off) the bridge restarts itself
+and says so on Prowl. After such a restart the next automatic restart waits 6x longer. While KNX is down the heat pump stays
+off (the control value times out), so a restart is safe.
+
+## HTTPS (v0.4)
+
+The web page is served over **HTTPS on port 443**; plain HTTP on port 80 redirects to it
+(switch the redirect off under "Web interface" if you also want the page unencrypted).
+It uses the HTTPS server that is part of the ESP-IDF (`esp_https_server`, built on esp-tls), so no extra library and no
+specific `espressif32` platform version is needed (checked against Arduino-ESP32 2.x / ESP-IDF 4.4 with mbedtls 2.x
+and 3.x / ESP-IDF 5 with mbedtls 3.x). If a core has no `esp_https_server`, the page is served over HTTP and says so.
+
+- **Certificate:** on the first start the bridge generates a self-signed certificate (EC P-256, valid 20 years, takes
+  well under a second) and stores it in NVS.
+- **Browser warning:** a self-signed certificate makes the browser warn once. The fingerprint is shown on the page
+  ("HTTPS certificate") so you can compare it.
+- **Your own certificate:** paste a certificate and an unencrypted private key (PEM) on the page and press
+  "Install and restart", for example one created with `mkcert` or:
+  `openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 3650 -subj "/CN=knx-ot-bridge.local" -addext "subjectAltName=DNS:knx-ot-bridge.local,IP:192.168.x.x"`.
+  RSA and EC keys work. "Generate new certificate" replaces it with a new self-signed one.
+- **If HTTPS cannot start** (for example a rejected certificate) the page falls back to plain HTTP with a warning, so you
+  can always repair it from the page.
+- The private key is stored in the NVS flash of the device without encryption (like the WiFi password in `secrets.h`).
+  Enable ESP32 flash encryption if the device can be physically accessed by others.
+- At most 3 simultaneous TLS connections (each needs about 40 kB of heap). The firmware upload on the page sends the
+  .bin file directly (shows progress) and takes about a minute.
+
 ## Firmware updates over WiFi (OTA)
 
 Two ways, both available once the device runs a firmware with OTA support and the `default_8MB.csv`
@@ -116,6 +156,28 @@ Parameters (branch "room temperature regulator function"):
 
 Do not use the same group address for the B.IQ "Heating indication" (object 37) and the bridge's
 "heating active" feedback; they mean different things (controller demand vs. heat pump state).
+
+## Outdoor temperature and shadow controller (experimental, v0.3)
+
+**Outdoor temperature.** The bridge reads it from the heat pump (OpenTherm ID 27, about once a minute). If the
+heat pump does not provide it, set an optional KNX group address ("Outdoor temperature", DPT 9.001) instead.
+
+**Shadow controller.** An internal room controller that runs *alongside* the B.IQ control value and only
+**logs** what it would do (`SHADOW:` lines and a row on the web page). It never sends anything to the heat pump.
+It combines:
+- a **heating curve** (flow temperature at two outdoor temperatures) as the base,
+- a slow **room trim** (P + I with anti-windup: the integral only accumulates while demand is on),
+- **predictive demand**: demand goes off when the predicted room temperature (current value + trend x horizon)
+  reaches the setpoint, which accounts for the heat that is still stored in a floor,
+- **minimum on/off times**, so the compressor runs long and at low speed instead of cycling.
+
+Compare the `SHADOW:` lines with the actual behaviour for a few days before trusting it. A control mode that
+lets it drive the heat pump is planned, not part of this version.
+
+**OpenTherm scan.** One minute after boot the bridge reads a list of standard read-only data IDs (starts counters,
+running hours, modulation, pressure, bounds, product type, ...) one per second and logs the result as `OT SCAN:`
+lines, ending with a summary of the supported IDs. This only reads, it never writes. Switch it off with
+"OT scan after boot" in the Logging section.
 
 ## Logging
 

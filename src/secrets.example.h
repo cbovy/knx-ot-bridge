@@ -10,3 +10,5 @@
 
 // Password for the web page (user name: admin). Empty ("") = no login.
 #define WEB_PASS ""
+
+// The Prowl API key is set on the web page (Alerts).

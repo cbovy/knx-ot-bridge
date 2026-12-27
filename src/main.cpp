@@ -16,14 +16,25 @@
 #include <time.h>
 #include "secrets.h"
 #include "config.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include "notify.h"
 
 // ---------- logging: Serial + syslog (UDP) ----------
 WiFiUDP   syslogUdp;
 IPAddress syslogIp;
 bool      syslogOk = false;
 
+// The web server handlers run in their own tasks and log too: serialize the output.
+SemaphoreHandle_t logMx = nullptr;
+struct LogLock {
+  LogLock()  { if (logMx) xSemaphoreTakeRecursive(logMx, portMAX_DELAY); }
+  ~LogLock() { if (logMx) xSemaphoreGiveRecursive(logMx); }
+};
+
 void logMsg(uint8_t severity, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void logMsg(uint8_t severity, const char* fmt, ...) {
+  LogLock lock;
   char msg[240];
   va_list ap;
   va_start(ap, fmt);
@@ -54,12 +65,16 @@ float    ctrlVal = NAN;     uint32_t ctrlAt = 0;
 float    roomTemp = NAN;  uint32_t roomTempAt = 0;  bool roomTempDirty = false;
 float    roomSet = NAN;   uint32_t roomSetAt = 0;   bool roomSetDirty = false;
 bool     demand = false;
-float    flowSet = 35.0f;
+float    flowSet = 35.0f;                 // flow temperature the bridge would request at the current control value
+// What is actually sent as TSet (OT ID 1): the flow temperature on demand, 0 = no demand otherwise.
+// The heat pump does not reliably follow CH-enable alone, so an explicit TSet = 0 is sent.
+static inline float tsetSent() { return demand ? flowSet : 0.0f; }
 float    boilerTemp = NAN, returnTemp = NAN;
 bool     chActive = false, fault = false;
 uint8_t  otFailures = 0;           // consecutive failed OT exchanges
 uint32_t otOk = 0, otFailTotal = 0;
 bool     otLinkUp = false, flame = false;
+#include "shadow.h"
 
 // ---------- OpenTherm ----------
 OpenTherm* ot = nullptr;
@@ -73,6 +88,9 @@ bool      connected = false;
 uint32_t  knxRxCount = 0;
 // (knxRxCount: number of group telegrams received through the tunnel)
 uint32_t  lastConnTry = 0, lastHb = 0, lastHbAck = 0;
+uint32_t  lastKnxUp = 0;          // last moment the tunnel was open (the outage duration is millis() - lastKnxUp)
+uint8_t   knxTries = 0;
+bool      knxAfterAutoRestart = false;   // set at boot when the previous restart was caused by a KNX outage
 
 void putHeader(uint8_t* b, uint16_t svc, uint16_t len) {
   b[0] = 0x06; b[1] = 0x10;
@@ -209,7 +227,8 @@ void handleGroupTelegram(uint16_t src, uint16_t dst, uint16_t cmd, uint8_t small
     for (uint8_t i = 0; i < nd && i < 6; i++) q += snprintf(q, raw + sizeof raw - q, "%02X ", data[i]);
     *q = '\0';
   }
-  if (dst != cfg.gaCtrl && dst != cfg.gaRoomTemp && dst != cfg.gaRoomSet) {
+  bool isOut = cfg.gaOutdoor != 0 && dst == cfg.gaOutdoor;
+  if (dst != cfg.gaCtrl && dst != cfg.gaRoomTemp && dst != cfg.gaRoomSet && !isOut) {
     if (cfg.logAllKnx)
       LOGI("KNX RX (other): %u.%u.%u -> %u/%u/%u %s raw=[%s]", src >> 12, (src >> 8) & 0xF, src & 0xFF,
            dst >> 11, (dst >> 8) & 7, dst & 0xFF, cs, raw);
@@ -220,12 +239,13 @@ void handleGroupTelegram(uint16_t src, uint16_t dst, uint16_t cmd, uint8_t small
          src >> 12, (src >> 8) & 0xF, src & 0xFF);
     return;
   }
-  if (dst == cfg.gaRoomTemp || dst == cfg.gaRoomSet) {          // DPT 9.001 (2 bytes)
-    const char* nm = dst == cfg.gaRoomTemp ? "Room temperature" : "Room setpoint";
+  if (dst == cfg.gaRoomTemp || dst == cfg.gaRoomSet || isOut) {          // DPT 9.001 (2 bytes)
+    const char* nm = isOut ? "Outdoor temperature" : dst == cfg.gaRoomTemp ? "Room temperature" : "Room setpoint";
     if (nd != 2) { LOGW("KNX RX: %s with unexpected length (len=%u, raw=[%s]) - expected DPT 9.001", nm, len, raw); return; }
     float v = getDpt9(data);
     if (v < -50.0f || v > 100.0f) { LOGW("KNX RX: %s %.2f C out of range, ignored", nm, v); return; }
-    if (dst == cfg.gaRoomTemp) { roomTemp = v; roomTempAt = millis(); roomTempDirty = true; }
+    if (isOut)                 { outdoorTemp = v; outdoorAt = millis(); }
+    else if (dst == cfg.gaRoomTemp) { roomTemp = v; roomTempAt = millis(); roomTempDirty = true; }
     else                     { roomSet = v;  roomSetAt = millis();  roomSetDirty = true; }
     LOGI("KNX RX: %u.%u.%u -> %u/%u/%u %s raw=[%s] => %s %.2f C",
          src >> 12, (src >> 8) & 0xF, src & 0xFF, dst >> 11, (dst >> 8) & 7, dst & 0xFF, cs, raw, nm, v);
@@ -258,6 +278,7 @@ bool knxPoll() {
         knxSend(cfg.gaCtrl, 0x0000, nullptr, 0);   // request current values (the queue spaces them out)
         knxSend(cfg.gaRoomTemp, 0x0000, nullptr, 0);
         knxSend(cfg.gaRoomSet, 0x0000, nullptr, 0);
+        if (cfg.gaOutdoor) knxSend(cfg.gaOutdoor, 0x0000, nullptr, 0);
       } else {
         LOGW("KNX: connect refused, status 0x%02X (no free tunnel?)", b[7]);
       }
@@ -311,13 +332,26 @@ void knxLoop() {
   uint32_t now = millis();                           // AFTER processing, otherwise 'now' may be < lastHbAck
   knxPump();
   if (!connected) {
-    static uint8_t tries = 0;
     if (now - lastConnTry > 10000) {
-      lastConnTry = now; knxConnect();
-      if (tries++ % 6 == 0) LOGI("KNX: connecting to %s:%u ...", cfg.gwIp.c_str(), cfg.gwPort);
+      lastConnTry = now;
+      if (knxTries > 0 && knxTries % 3 == 0) {       // 30 s without an answer: start over with a fresh socket
+        udp.stop(); udp.begin(cfg.localPort);
+        LOGW("KNX: no answer from %s, UDP socket reopened", cfg.gwIp.c_str());
+      }
+      knxConnect();
+      if (knxTries++ % 6 == 0) LOGI("KNX: connecting to %s:%u ...", cfg.gwIp.c_str(), cfg.gwPort);
+    }
+    // Last resort: a restart cures what the retries do not. After such a restart wait 6x longer before the next one.
+    uint32_t limit = (uint32_t)cfg.knxRestartMin * 60000UL * (knxAfterAutoRestart ? 6 : 1);
+    if (cfg.knxRestartMin && now - lastKnxUp > limit) {
+      LOGW("KNX: tunnel down for %lu min, restarting", (unsigned long)((now - lastKnxUp) / 60000));
+      char why[80];
+      snprintf(why, sizeof why, "KNX tunnel was down for %lu min (automatic restart)", (unsigned long)((now - lastKnxUp) / 60000));
+      restartWithReason(why);
     }
     return;
   }
+  lastKnxUp = now; knxTries = 0;
   if (now - lastHb > 55000) { lastHb = now; knxHeartbeat(); }
   if ((int32_t)(now - lastHbAck) > 180000) knxDrop("no heartbeat response");
 }
@@ -394,6 +428,7 @@ void otRx(uint8_t id, const char* label, unsigned long r) {
                         v >> 8, v & 0xFF, v & 1, (v >> 1) & 1, (v >> 2) & 1, (v >> 3) & 1, (v >> 4) & 1); break;
       case 3:  snprintf(d, sizeof d, "config=0x%02X member-id=%u", v >> 8, v & 0xFF); break;
       case 25: snprintf(d, sizeof d, "flow=%.2f C", f88(v)); break;
+      case 27: snprintf(d, sizeof d, "outside=%.2f C", f88(v)); break;
       case 28: snprintf(d, sizeof d, "return=%.2f C", f88(v)); break;
       default: break;
     }
@@ -446,6 +481,41 @@ void otWriteAck(const OtReq& rq, unsigned long r, bool valid) {
     LOGI("OT: %s %.2f C accepted (WRITE_ACK)", rq.label, f88(rq.data));
 }
 
+// ---------- OpenTherm scan: which standard data IDs does the slave support? ----------
+static const uint8_t SCAN_IDS[] = {5, 6, 9, 14, 15, 17, 18, 19, 26, 29, 30, 31, 32, 33, 34, 35, 48, 49, 56, 57, 100,
+                                   116, 117, 118, 119, 120, 121, 122, 123, 125, 126, 127};
+static const uint8_t SCAN_N = sizeof SCAN_IDS;
+static uint8_t scanIdx = 0, scanOk = 0;
+static bool    scanDone = false;
+static char    scanList[160] = "";
+
+static void scanHandle(const OtReq& rq, unsigned long r) {
+  uint8_t t = (r >> 28) & 7;
+  uint16_t v = r & 0xFFFF;
+  if (r == 0) {
+    LOGI("OT SCAN: id=%-3u no response", rq.id);
+  } else if (t == 4 && ((r >> 16) & 0xFF) == rq.id && ot->isValidResponse(r)) {
+    LOGI("OT SCAN: id=%-3u SUPPORTED data=0x%04X  u16=%u  s16=%d  f8.8=%.2f  bytes=%u/%u",
+         rq.id, v, v, (int16_t)v, f88(v), v >> 8, v & 0xFF);
+    scanOk++;
+    size_t n = strlen(scanList);
+    if (n < sizeof scanList - 6) snprintf(scanList + n, sizeof scanList - n, "%s%u", n ? "," : "", rq.id);
+  } else {
+    LOGI("OT SCAN: id=%-3u not supported (%s)", rq.id, otTypeName(t));
+  }
+}
+
+static void scanStep() {                        // called after each status response: one ID at a time
+  if (scanDone || !cfg.otScan || millis() < 60000UL) return;
+  if (scanIdx >= SCAN_N) {
+    scanDone = true;
+    LOGI("OT SCAN: done, %u of %u IDs supported: %s", scanOk, SCAN_N, scanOk ? scanList : "none");
+    return;
+  }
+  if (scanIdx == 0) LOGI("OT SCAN: start (%u IDs, read-only)", SCAN_N);
+  otEnqueue(OT_READ, SCAN_IDS[scanIdx++], 0, "Scan");
+}
+
 void otHandleResponse(const OtReq& rq, unsigned long r, int st) {
   bool valid = ot->isValidResponse(r);
   // Stricter check: a read must be answered with READ_ACK (4) carrying the same data ID.
@@ -477,7 +547,7 @@ void otHandleResponse(const OtReq& rq, unsigned long r, int st) {
     if (nFlame != flame)   { LOGI("OT: flame -> %d", nFlame); }
     chActive = nCh; fault = nFault; flame = nFlame;
 
-    if (demand) otEnqueue(OT_WRITE, 1, toF88(flowSet), "TSet");
+    otEnqueue(OT_WRITE, 1, toF88(tsetSent()), "TSet");          // always: TSet = 0 when there is no demand
     uint32_t nowMs = millis();
     bool tFresh = !isnan(roomTemp) && (nowMs - roomTempAt < (uint32_t)cfg.roomTimeoutMin * 60000UL);
     if (tFresh && (roomTempDirty || nowMs - otLastRoomT >= (uint32_t)cfg.roomResendS * 1000UL)) {
@@ -489,24 +559,40 @@ void otHandleResponse(const OtReq& rq, unsigned long r, int st) {
       otEnqueue(OT_WRITE, 16, toF88(roomSet), "RoomSetpoint");      // ID 16 TrSet
     }
     if (!otCfgRead) { otCfgRead = true; otEnqueue(OT_READ, 3, 0, "SlaveConfig"); }
+    if (otLinkUp && valid) scanStep();
     if (millis() - otLastSlow > 10000) {
       otLastSlow = millis();
       otEnqueue(OT_READ, 25, 0, "Flow");
       otEnqueue(OT_READ, 28, 0, "Return");
+      static uint8_t slowN = 0;
+      if (!cfg.gaOutdoor && !otOutdoorUnsupported && (slowN++ % 6) == 0) otEnqueue(OT_READ, 27, 0, "Outside");   // about once a minute
     }
     return;
   }
 
   if (rq.type == OT_WRITE) { otWriteAck(rq, r, valid); return; }
+  if (!strcmp(rq.label, "Scan")) { scanHandle(rq, r); return; }
 
   otRx(rq.id, rq.label, r);
   // Plausibility limits (0..100 C) so line noise never reaches the logs or KNX
   auto plausible = [](float t) { return !isnan(t) && t >= 0.0f && t <= 100.0f; };
   if (valid && rq.id == 25) { float t = f88(r & 0xFFFF); if (plausible(t)) boilerTemp = t; else LOGW("OT: implausible flow %.1f C ignored", t); }
   if (valid && rq.id == 28) { float t = f88(r & 0xFFFF); if (plausible(t)) returnTemp = t; else LOGW("OT: implausible return %.1f C ignored", t); }
+  if (rq.id == 27) {                            // outdoor temperature (optional for the slave)
+    static uint8_t unsupported = 0;
+    if (valid) {
+      unsupported = 0;
+      float t = f88(r & 0xFFFF);
+      if (t >= -50.0f && t <= 60.0f) { outdoorTemp = t; outdoorAt = millis(); }
+      else LOGW("OT: implausible outside temperature %.1f C ignored", t);
+    } else if ((((r >> 28) & 7) == 7 || ((r >> 28) & 7) == 6) && ++unsupported >= 3) {
+      otOutdoorUnsupported = true;
+      LOGW("OT: the heat pump does not provide the outside temperature (ID 27). Configure an outdoor KNX group address instead.");
+    }
+  }
   if (rq.id == 28)                              // last of the slow reads: summary
-    LOGI("OT: demand=%d flow requested=%.1f measured=%.1f return=%.1f CH=%d flame=%d fault=%d",
-         demand, flowSet, boilerTemp, returnTemp, chActive, flame, fault);
+    LOGI("OT: demand=%d TSet sent=%.1f measured=%.1f return=%.1f CH=%d flame=%d fault=%d",
+         demand, tsetSent(), boilerTemp, returnTemp, chActive, flame, fault);
 }
 
 // Call on every loop iteration
@@ -547,7 +633,7 @@ void logSummary() {
        WiFi.RSSI(), connected ? "ok" : "OFF", (unsigned long)knxRxCount,
        isnan(ctrlVal) ? -1.0f : ctrlVal, isnan(ctrlVal) ? 0UL : (unsigned long)((millis() - ctrlAt) / 1000),
        isnan(roomTemp) ? -99.0f : roomTemp, isnan(roomSet) ? -99.0f : roomSet,
-       demand, flowSet,
+       demand, tsetSent(),
        otLinkUp ? "ok" : "OFF", (unsigned long)otOk, (unsigned long)otFailTotal, ESP.getFreeHeap());
 }
 
@@ -564,6 +650,52 @@ void publishStatus() {
   }
 }
 
+// ---------- alerts (Prowl) ----------
+struct Alert { const char* name; bool active, sent; uint32_t since; };
+static void alertCheck(Alert& a, bool bad, int8_t prio, const char* what) {
+  uint32_t now = millis();
+  if (bad) {
+    if (!a.active) { a.active = true; a.sent = false; a.since = now; }
+    if (!a.sent && now - a.since >= (uint32_t)cfg.alertDelayMin * 60000UL) {
+      a.sent = true;
+      LOGW("ALERT: %s", what);
+      notify(prio, a.name, "%s", what);
+    }
+  } else if (a.active) {
+    a.active = false;
+    if (a.sent) {
+      LOGI("ALERT cleared: %s", a.name);
+      notify(-1, a.name, "Resolved: %s (after %lu min)", a.name, (unsigned long)((now - a.since) / 60000));
+    }
+  }
+}
+
+void alertsLoop() {
+  static Alert aKnx{"KNX tunnel"}, aOt{"OpenTherm"}, aFault{"Heat pump fault"}, aCtrl{"Control value"}, aHeap{"Memory"};
+  static bool wifiWas = true; static uint32_t wifiLostAt = 0;
+  uint32_t now = millis();
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  if (!wifi && wifiWas) wifiLostAt = now;
+  if (wifi && !wifiWas && now - wifiLostAt >= (uint32_t)cfg.alertDelayMin * 60000UL)
+    notify(0, "WiFi", "Connection was lost for %lu min and is back", (unsigned long)((now - wifiLostAt) / 60000));
+  wifiWas = wifi;
+
+  alertCheck(aKnx, !connected, 1,
+             "No KNX tunnel: the control value of the thermostat is not received, heating switches off after the timeout.");
+  alertCheck(aOt, !otLinkUp, 1, "No OpenTherm connection to the heat pump (check wiring and power).");
+  alertCheck(aFault, otLinkUp && fault, 1, "The heat pump reports a fault (OpenTherm fault bit).");
+  bool ctrlStale = connected && (isnan(ctrlVal) || now - ctrlAt > (uint32_t)cfg.ctrlTimeoutMin * 60000UL);
+  alertCheck(aCtrl, ctrlStale, 1, "No control value received from the thermostat: heating is switched off.");
+  alertCheck(aHeap, ESP.getFreeHeap() < 50000, 0, "Free memory of the bridge is very low.");
+}
+
+void notifyLoop() {
+  if (!noteResNew) return;
+  noteResNew = false;
+  if (noteRes > 0) LOGI("PROWL: message sent");
+  else LOGW("PROWL: not delivered (%s)", noteResText);
+}
+
 #include "webui.h"
 
 volatile int wifiDiscReason = -1;
@@ -572,6 +704,7 @@ void onWifiEvent(WiFiEvent_t ev, WiFiEventInfo_t info) {
 }
 
 void setup() {
+  logMx = xSemaphoreCreateRecursiveMutex();
   Serial.begin(115200);
   cfgLoad();
   gwIp.fromString(cfg.gwIp);
@@ -591,6 +724,16 @@ void setup() {
     else Serial.println("Syslog: hostname cannot be resolved, Serial only");
   }
   LOGI("Reset reason: %d (1=power-on, 3=software, 4=panic, 5-7=watchdog, 8=deep sleep, 9=brown-out)", (int)esp_reset_reason());
+  {
+    String why = bootReason();
+    knxAfterAutoRestart = why.startsWith("KNX");
+    bool serious = knxAfterAutoRestart || why.startsWith("CRASH") || why.startsWith("WATCHDOG") || why.startsWith("BROWN");
+    LOGI("Restart reason: %s", why.c_str());
+    if (prowlEnabled()) {
+      LOGI("Prowl alerts active (alert after %u min)", cfg.alertDelayMin);
+      if (cfg.notifyBoot || serious) notify(serious ? 1 : 0, "Restarted", "Reason: %s. Firmware %s.", why.c_str(), FW_VERSION);
+    }
+  }
   udp.begin(cfg.localPort);
   ot = new OpenTherm(cfg.otIn, cfg.otOut);
   ot->begin(otIsr, otProcessResponse);
@@ -619,7 +762,10 @@ void loop() {
   ArduinoOTA.handle();
   webLoop();
   knxLoop();
+  alertsLoop();
+  notifyLoop();
   computeControl();
+  shadowStep();
   otPoll();
   publishStatus();
   logSummary();
