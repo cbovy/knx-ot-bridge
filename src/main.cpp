@@ -111,13 +111,17 @@ void udpSend(const uint8_t* b, size_t n) {
   udp.endPacket();
 }
 
+char knxIaStr[12] = "-";   // physical address the interface gave us
+
 void knxConnect() {
-  uint8_t b[26];
-  putHeader(b, 0x0205, 26);
+  uint8_t b[28];
+  uint8_t len = cfg.knxPa ? 28 : 26;
+  putHeader(b, 0x0205, len);
   putHpai(b + 6);    // control endpoint
   putHpai(b + 14);   // data endpoint
-  b[22] = 4; b[23] = 0x04; b[24] = 0x02; b[25] = 0x00;  // CRI: tunnel, link layer
-  udpSend(b, sizeof b);
+  b[22] = cfg.knxPa ? 6 : 4; b[23] = 0x04; b[24] = 0x02; b[25] = 0x00;  // CRI: tunnel, link layer
+  if (cfg.knxPa) { b[26] = cfg.knxPa >> 8; b[27] = cfg.knxPa & 0xFF; }  // extended CRI (tunnelling v2): requested address
+  udpSend(b, len);
 }
 
 void knxHeartbeat() {
@@ -274,13 +278,19 @@ bool knxPoll() {
         channel = b[6]; connected = true; txSeq = 0;
         knxOutHead = knxOutTail = 0; knxAwaitAck = false;
         lastHb = lastHbAck = millis();
-        LOGI("KNX: tunnel open, channel %u", channel);
+        uint16_t ia = (n >= 20 && b[16] >= 4 && b[17] == 0x04) ? (uint16_t)((b[18] << 8) | b[19]) : 0;   // CRD
+        snprintf(knxIaStr, sizeof knxIaStr, "%u.%u.%u", ia >> 12, (ia >> 8) & 0xF, ia & 0xFF);
+        LOGI("KNX: tunnel open, channel %u, physical address %s", channel, ia ? knxIaStr : "unknown");
+        if (cfg.knxPa && ia && ia != cfg.knxPa)
+          LOGW("KNX: the interface assigned %s instead of the requested %s (no support for requesting an address?)", knxIaStr, paToStr(cfg.knxPa).c_str());
         knxSend(cfg.gaCtrl, 0x0000, nullptr, 0);   // request current values (the queue spaces them out)
         knxSend(cfg.gaRoomTemp, 0x0000, nullptr, 0);
         knxSend(cfg.gaRoomSet, 0x0000, nullptr, 0);
         if (cfg.gaOutdoor) knxSend(cfg.gaOutdoor, 0x0000, nullptr, 0);
       } else {
-        LOGW("KNX: connect refused, status 0x%02X (no free tunnel?)", b[7]);
+        const char* why = b[7] == 0x24 ? "no free tunnel" : b[7] == 0x2D ? "requested address not available on this interface" :
+                          b[7] == 0x2E ? "requested address is in use" : b[7] == 0x22 || b[7] == 0x23 ? "request not supported" : "?";
+        LOGW("KNX: connect refused, status 0x%02X (%s)", b[7], why);
       }
       break;
     case 0x0208:  // CONNECTIONSTATE_RESPONSE

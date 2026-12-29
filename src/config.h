@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
-#define FW_VERSION "0.4.2"
+#define FW_VERSION "0.4.3"
 
 // Group address as a number. 0 = not used.
 constexpr uint16_t GA(uint8_t m, uint8_t mid, uint8_t sub) {
@@ -15,6 +15,7 @@ struct Config {
   // KNX
   String   gwIp;
   uint16_t gwPort, localPort;
+  uint16_t knxPa;                                           // requested physical address of the tunnel (0 = interface chooses)
   uint16_t gaCtrl, gaRoomTemp, gaRoomSet;                  // inbound (B.IQ -> ESP)
   uint16_t gaOutdoor;                                       // inbound, optional: outdoor temperature (else OT ID 27)
   uint16_t gaFlowSet, gaFlowAct, gaReturn, gaCh, gaFault;            // outbound (ESP -> KNX)
@@ -44,6 +45,7 @@ struct Config {
 Config cfg;
 
 void cfgDefaults(Config& c) {
+  c.knxPa = 0;
   c.gwIp = "192.168.1.50";   c.gwPort = 3671; c.localPort = 3672;
   c.gaCtrl = GA(10, 0, 3);  c.gaRoomTemp = GA(10, 0, 0); c.gaRoomSet = GA(10, 0, 1);
   c.gaOutdoor = 0;
@@ -63,7 +65,7 @@ void cfgDefaults(Config& c) {
 }
 
 // ---- Field table: the same table builds the form, validates and stores ----
-enum FType : uint8_t { F_SECRET, F_STR, F_U16, F_U8, F_FLOAT, F_BOOL, F_GA };
+enum FType : uint8_t { F_SECRET, F_STR, F_U16, F_U8, F_FLOAT, F_BOOL, F_GA, F_PA };
 struct Field {
   const char* key;    // NVS key (max 15 chars) and form field name
   const char* group;
@@ -87,6 +89,7 @@ int cfgFields(Config& c, Field* f) {
   const char* G9 = "Alerts (Prowl)";
   const char* G7 = "Shadow controller (experimental: only logs what it would do, does not control)";
   f[i++] = {"gwIp",    G1, "KNX IP interface (IP address)", "address of the KNX IP interface", F_STR, &c.gwIp, 0, 15};
+  f[i++] = {"knxPa",  G1, "Physical address of this tunnel (optional)", "e.g. 1.1.250: one of the tunnel addresses set in ETS on the interface, so that ETS/Gira keep theirs. Empty = the interface picks a free one. Needs an interface with tunnelling v2", F_PA, &c.knxPa, 0, 0};
   f[i++] = {"gwPort",  G1, "Interface port", "default 3671", F_U16, &c.gwPort, 1, 65535};
   f[i++] = {"locPort", G1, "Local UDP port", "default 3672", F_U16, &c.localPort, 1, 65535};
   f[i++] = {"gaCtrl",  G2, "Control value heating", "DPT 5.001, B.IQ object 42, e.g. 10/0/3", F_GA, &c.gaCtrl, 0, 0};
@@ -148,6 +151,7 @@ void cfgLoad() {
       case F_SECRET:
       case F_STR:   *(String*)f[i].p   = p.getString(f[i].key, *(String*)df[i].p); break;
       case F_U16:
+      case F_PA:
       case F_GA:    *(uint16_t*)f[i].p = p.getUShort(f[i].key, *(uint16_t*)df[i].p); break;
       case F_U8:    *(uint8_t*)f[i].p  = p.getUChar(f[i].key, *(uint8_t*)df[i].p); break;
       case F_FLOAT: *(float*)f[i].p    = p.getFloat(f[i].key, *(float*)df[i].p); break;
@@ -167,6 +171,7 @@ void cfgSave(Config& c) {
       case F_SECRET:
       case F_STR:   p.putString(f[i].key, *(String*)f[i].p); break;
       case F_U16:
+      case F_PA:
       case F_GA:    p.putUShort(f[i].key, *(uint16_t*)f[i].p); break;
       case F_U8:    p.putUChar(f[i].key, *(uint8_t*)f[i].p); break;
       case F_FLOAT: p.putFloat(f[i].key, *(float*)f[i].p); break;
@@ -205,5 +210,28 @@ bool gaParse(const String& s, uint16_t& out) {
   int m = sm.toInt(), mid = sd.toInt(), sub = ss.toInt();
   if (m > 31 || mid > 7 || sub > 255) return false;
   out = GA(m, mid, sub);
+  return out != 0;
+}
+
+// Physical (individual) address "area.line.device", e.g. 1.1.250; empty = 0 (automatic).
+String paToStr(uint16_t pa) {
+  if (pa == 0) return "";
+  char b[16];
+  snprintf(b, sizeof b, "%u.%u.%u", pa >> 12, (pa >> 8) & 0xF, pa & 0xFF);
+  return b;
+}
+bool paParse(const String& s, uint16_t& out) {
+  String t = s; t.trim();
+  if (t.length() == 0) { out = 0; return true; }
+  int a = t.indexOf('.'), b = t.indexOf('.', a + 1);
+  if (a < 1 || b < a + 2 || t.indexOf('.', b + 1) >= 0) return false;
+  String parts[3] = {t.substring(0, a), t.substring(a + 1, b), t.substring(b + 1)};
+  for (const String& x : parts) {
+    if (x.length() == 0 || x.length() > 3) return false;
+    for (unsigned k = 0; k < x.length(); k++) if (!isdigit(x[k])) return false;
+  }
+  int ar = parts[0].toInt(), ln = parts[1].toInt(), dv = parts[2].toInt();
+  if (ar > 15 || ln > 15 || dv > 255) return false;
+  out = (uint16_t)((ar << 12) | (ln << 8) | dv);
   return out != 0;
 }

@@ -75,6 +75,16 @@ Outbound group addresses (flow requested, flow measured, return measured, heatin
 **empty by default** and nothing is sent until you fill them in. The three inbound addresses and the
 KNX interface address must be set before the bridge is useful.
 
+## Fixed physical address of the tunnel (v0.4.3)
+
+Normally the KNX IP interface gives a new tunnel connection the first free tunnel address, which can occupy the address
+that ETS or a Gira HomeServer wants to use. Set "Physical address of this tunnel" (e.g. `1.1.250`) under "KNX connection":
+the bridge then asks for exactly that address with an extended connection request (KNXnet/IP tunnelling v2, the same way
+ETS does). The address must be one of the tunnel addresses configured on the interface (in ETS). The address that was
+really assigned is logged (`KNX: tunnel open, channel N, physical address X`) and shown on the status page. If the interface
+does not support this it assigns another address (a warning is logged); if the address is in use or unknown the connection is
+refused and the status code is logged. Empty = the interface chooses (as before).
+
 ## Alerts on your phone (Prowl, v0.4.1)
 
 Enter your Prowl API key on the web page under "Alerts" (stored in the flash of the device, not shown again; leave the field empty to keep it, `-` removes it). No key = off. A `PROWL_API_KEY` in `secrets.h` still works as a fallback.

@@ -324,17 +324,17 @@ static const char PAGE_HEAD[] PROGMEM =
 
 static esp_err_t hStatus(httpd_req_t* r) {
   if (!webAuth(r)) return ESP_OK;
-  char b[760];
+  char b[800];
   int n = snprintf(b, sizeof b,
     "{\"up\":%lu,\"wifi\":%d,\"knx\":%d,\"knxrx\":%lu,\"ctrlVal\":%.1f,\"room\":%.1f,\"roomSet\":%.1f,"
     "\"demand\":%d,\"tset\":%.1f,\"ot\":%d,\"flow\":%.1f,\"ret\":%.1f,\"ch\":%d,\"flame\":%d,\"fault\":%d,"
-    "\"ok\":%lu,\"fail\":%lu,\"heap\":%u,\"out\":%.1f,\"shd\":%d,\"sht\":%.1f,\"shp\":%.2f}",
+    "\"ok\":%lu,\"fail\":%lu,\"heap\":%u,\"out\":%.1f,\"shd\":%d,\"sht\":%.1f,\"shp\":%.2f,\"tia\":\"%s\"}",
     (unsigned long)(millis() / 1000), WiFi.RSSI(), connected ? 1 : 0, (unsigned long)knxRxCount,
     isnan(ctrlVal) ? -1.0f : ctrlVal, isnan(roomTemp) ? -99.0f : roomTemp, isnan(roomSet) ? -99.0f : roomSet,
     demand ? 1 : 0, tsetSent(), otLinkUp ? 1 : 0, isnan(boilerTemp) ? -99.0f : boilerTemp, isnan(returnTemp) ? -99.0f : returnTemp,
     chActive ? 1 : 0, flame ? 1 : 0, fault ? 1 : 0,
     (unsigned long)otOk, (unsigned long)otFailTotal, ESP.getFreeHeap(),
-    outdoorFresh() ? outdoorTemp : -99.0f, shValid ? (shDemand ? 1 : 0) : -1, shTset, isnan(shPred) ? -99.0f : shPred);
+    outdoorFresh() ? outdoorTemp : -99.0f, shValid ? (shDemand ? 1 : 0) : -1, shTset, isnan(shPred) ? -99.0f : shPred, connected ? knxIaStr : "-");
   return sendBody(r, "200 OK", "application/json", b, n);
 }
 
@@ -349,7 +349,7 @@ static esp_err_t webForm(httpd_req_t* r, const String& errors, Config& c) {
   h += "<div class=card><table>"
        "<tr><td>Uptime</td><td><span id=up></span> s</td></tr>"
        "<tr><td>WiFi</td><td><span id=wifi></span> dBm</td></tr>"
-       "<tr><td>KNX tunnel</td><td><span id=knx></span> (<span id=knxrx></span> telegrams)</td></tr>"
+       "<tr><td>KNX tunnel</td><td><span id=knx></span>, address <span id=tia></span> (<span id=knxrx></span> telegrams)</td></tr>"
        "<tr><td>Control value</td><td><span id=ctrlVal></span> %</td></tr>"
        "<tr><td>Room / setpoint</td><td><span id=room></span> / <span id=roomSet></span> &deg;C</td></tr>"
        "<tr><td>Heat demand</td><td><span id=demand></span></td></tr>"
@@ -372,6 +372,7 @@ static esp_err_t webForm(httpd_req_t* r, const String& errors, Config& c) {
       case F_U8:    val = String(*(uint8_t*)f[i].p); break;
       case F_FLOAT: val = String(*(float*)f[i].p, 1); break;
       case F_GA:    val = gaToStr(*(uint16_t*)f[i].p); break;
+      case F_PA:    val = paToStr(*(uint16_t*)f[i].p); break;
       default: break;
     }
     if (f[i].t == F_SECRET) {
@@ -422,7 +423,7 @@ static esp_err_t webForm(httpd_req_t* r, const String& errors, Config& c) {
        "function u(){fetch('/status').then(r=>r.json()).then(d=>{"
        "const s=(i,v)=>{const e=document.getElementById(i);if(e)e.textContent=v};"
        "const yn=v=>v?'yes':'no',ok=v=>v?'connected':'NONE';"
-       "s('up',d.up);s('wifi',d.wifi);s('knx',ok(d.knx));s('knxrx',d.knxrx);"
+       "s('up',d.up);s('wifi',d.wifi);s('knx',ok(d.knx));s('knxrx',d.knxrx);s('tia',d.tia);"
        "s('ctrlVal',d.ctrlVal<0?'-':d.ctrlVal);s('room',d.room<-90?'-':d.room);s('roomSet',d.roomSet<-90?'-':d.roomSet);"
        "s('demand',yn(d.demand));s('tset',d.tset);s('ot',ok(d.ot));s('ok',d.ok);s('fail',d.fail);"
        "s('out',d.out<-90?'-':d.out);s('shd',d.shd<0?'-':yn(d.shd));s('sht',d.shd<0?'-':d.sht);s('shp',d.shp<-90?'-':d.shp);"
@@ -476,6 +477,10 @@ static esp_err_t hSave(httpd_req_t* r) {
       case F_BOOL: *(bool*)f[i].p = formHas(form, f[i].key); break;
       case F_GA: {
         uint16_t g; if (!gaParse(a, g)) err += bad; else *(uint16_t*)f[i].p = g;
+        break;
+      }
+      case F_PA: {
+        uint16_t g; if (!paParse(a, g)) err += bad; else *(uint16_t*)f[i].p = g;
         break;
       }
       default: {
