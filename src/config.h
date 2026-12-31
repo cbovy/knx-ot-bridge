@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
-#define FW_VERSION "0.4.3"
+#define FW_VERSION "0.4.4"
 
 // Group address as a number. 0 = not used.
 constexpr uint16_t GA(uint8_t m, uint8_t mid, uint8_t sub) {
@@ -21,6 +21,7 @@ struct Config {
   uint16_t gaFlowSet, gaFlowAct, gaReturn, gaCh, gaFault;            // outbound (ESP -> KNX)
   // Control
   float    flowMin, flowMax, demandOn, demandOff;
+  uint8_t  minOnMin, minOffMin;                             // minimum time the heat demand stays on / off (minutes, 0 = off)
   uint16_t ctrlTimeoutMin, roomTimeoutMin, roomResendS;
   // Shadow controller (experimental: computes what an internal controller WOULD do, only logs)
   bool     shOn;
@@ -51,6 +52,7 @@ void cfgDefaults(Config& c) {
   c.gaOutdoor = 0;
   c.gaFlowSet = 0; c.gaFlowAct = 0; c.gaReturn = 0; c.gaCh = 0; c.gaFault = 0;   // outbound: disabled by default, fill in yourself
   c.flowMin = 25.0f; c.flowMax = 45.0f; c.demandOn = 5.0f; c.demandOff = 0.0f;
+  c.minOnMin = 30; c.minOffMin = 20;
   c.ctrlTimeoutMin = 20; c.roomTimeoutMin = 30; c.roomResendS = 10;
   c.shOn = true;
   c.shOutA = 10.0f; c.shFlowA = 28.0f; c.shOutB = -5.0f; c.shFlowB = 38.0f;
@@ -104,6 +106,8 @@ int cfgFields(Config& c, Field* f) {
   f[i++] = {"flowMin", G4, "Flow temperature at 0 % control value (C)", "", F_FLOAT, &c.flowMin, 10, 80};
   f[i++] = {"flowMax", G4, "Flow temperature at 100 % control value (C)", "must be higher than the minimum", F_FLOAT, &c.flowMax, 10, 80};
   f[i++] = {"dOn",     G4, "Heat demand ON from (%)", "", F_FLOAT, &c.demandOn, 0, 100};
+  f[i++] = {"dMinOn",  G4, "Minimum time demand stays ON (min)", "prevents short runs when the control value flickers; 0 = off", F_U8, &c.minOnMin, 0, 120};
+  f[i++] = {"dMinOff", G4, "Minimum time demand stays OFF (min)", "delays a new start at most this long; 0 = off", F_U8, &c.minOffMin, 0, 120};
   f[i++] = {"dOff",    G4, "Heat demand OFF at or below (%)", "must be lower than 'ON from'", F_FLOAT, &c.demandOff, 0, 100};
   f[i++] = {"ctrlTo", G4, "Control value timeout (min)", "heating turns off afterwards (fail-safe)", F_U16, &c.ctrlTimeoutMin, 1, 1440};
   f[i++] = {"roomTo",  G4, "Room temperature timeout (min)", "older values are not forwarded", F_U16, &c.roomTimeoutMin, 1, 1440};

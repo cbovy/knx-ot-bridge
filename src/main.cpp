@@ -369,6 +369,8 @@ void knxLoop() {
 // ---------- control ----------
 void computeControl() {
   static bool prevDemand = false, prevStale = true;
+  static bool want = false, stamped = false, held = false;   // wanted demand (hysteresis only) and minimum on/off timing
+  static uint32_t demandSince = 0;
   static float prevFlow = NAN;
   uint32_t now = millis();
   bool ctrlFresh = !isnan(ctrlVal) && (now - ctrlAt < (uint32_t)cfg.ctrlTimeoutMin * 60000UL);
@@ -377,10 +379,20 @@ void computeControl() {
     else LOGI("CTRL: control value fresh again");
     prevStale = !ctrlFresh;
   }
-  if (!ctrlFresh) { demand = false; }
+  if (!ctrlFresh) { demand = false; want = false; stamped = false; held = false; }   // fail-safe: off immediately
   else {
-    if (ctrlVal >= cfg.demandOn) demand = true;
-    else if (ctrlVal <= cfg.demandOff) demand = false;
+    if (ctrlVal >= cfg.demandOn) want = true;
+    else if (ctrlVal <= cfg.demandOff) want = false;
+    if (want != demand) {
+      // The B.IQ value flickers between 0 and ~10 % at low load: hold each state for a minimum time
+      uint32_t minMs = (uint32_t)(demand ? cfg.minOnMin : cfg.minOffMin) * 60000UL;
+      if (!stamped || now - demandSince >= minMs) { demand = want; demandSince = now; stamped = true; held = false; }
+      else if (!held) {
+        held = true;
+        LOGI("CTRL: demand %s wanted (control value %.1f %%), held back by the minimum %s time (%lu min left)", want ? "ON" : "OFF", ctrlVal,
+             demand ? "ON" : "OFF", (unsigned long)((minMs - (now - demandSince) + 59999) / 60000));
+      }
+    } else held = false;
     flowSet = cfg.flowMin + (cfg.flowMax - cfg.flowMin) * constrain(ctrlVal, 0.0f, 100.0f) / 100.0f;
   }
   if (demand != prevDemand) {

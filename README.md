@@ -75,6 +75,14 @@ Outbound group addresses (flow requested, flow measured, return measured, heatin
 **empty by default** and nothing is sent until you fill them in. The three inbound addresses and the
 KNX interface address must be set before the bridge is useful.
 
+## Minimum on/off time of the heat demand (v0.4.4)
+
+The control value of the B.IQ flickers between 0 and about 10 % when little heat is needed. Without a filter every flicker
+above "Heat demand ON from" starts the heat pump for a few minutes. "Minimum time demand stays ON / OFF" (default 30 / 20 min,
+0 = off) holds each state for at least that long. Starting is delayed by at most the minimum OFF time; a stopped demand
+keeps the heat pump running for at most the minimum ON time (at the minimum flow temperature). A missing control value
+(fail-safe, KNX lost) still switches the heating off immediately. The log shows `CTRL: demand ON wanted ... held back`.
+
 ## Fixed physical address of the tunnel (v0.4.3)
 
 Normally the KNX IP interface gives a new tunnel connection the first free tunnel address, which can occupy the address
